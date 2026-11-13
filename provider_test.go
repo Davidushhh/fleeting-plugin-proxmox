@@ -223,6 +223,13 @@ func (m *mockProxmox) handler(t *testing.T) http.Handler {
 		case r.URL.Path == "/api2/json/pools/ci":
 			write(map[string]any{"poolid": "ci"})
 			return
+		case strings.Contains(r.URL.Path, "/storage/") && strings.HasSuffix(r.URL.Path, "/content"):
+			volumes := []map[string]any{}
+			for _, vm := range m.vms {
+				volumes = append(volumes, map[string]any{"vmid": vm.VMID, "volid": strings.Split(vm.DiskDef, ",")[0]})
+			}
+			write(volumes)
+			return
 		case strings.HasPrefix(r.URL.Path, "/api2/json/storage/"):
 			storage := path.Base(r.URL.Path)
 			cfg, ok := m.storageCfgs[storage]
@@ -664,6 +671,7 @@ func TestInitDeletesPreexistingStoppedManagedInstances(t *testing.T) {
 	_, err := group.Init(context.Background(), hclog.NewNullLogger(), provider.Settings{})
 	require.NoError(t, err)
 	require.Empty(t, mock.snapshotVMs())
+	require.NoError(t, group.Shutdown(context.Background()))
 }
 
 func TestInitDeletesManagedInstancesOutsideStaticIPPool(t *testing.T) {
@@ -736,6 +744,7 @@ func TestInitDeletesManagedInstancesOutsideStaticIPPool(t *testing.T) {
 	require.NoError(t, err)
 	require.NotContains(t, snapshot.Leases, "10.10.20.50")
 	require.Equal(t, "node1/5001", snapshot.Leases["10.10.20.100"].Key)
+	require.NoError(t, group.Shutdown(context.Background()))
 }
 
 func TestIncreaseReturnsAfterRequestsAreAccepted(t *testing.T) {
@@ -1444,7 +1453,7 @@ func TestLinkedCloneModeFailsInitWithoutLocalTemplate(t *testing.T) {
 	require.Contains(t, err.Error(), "clone_mode=linked requires a local template")
 }
 
-func TestManagedTemplateReplacementReusesObsoleteVMID(t *testing.T) {
+func TestManagedTemplateReplacementUsesNewVMID(t *testing.T) {
 	t.Parallel()
 
 	mock := newMockProxmox()
@@ -1497,7 +1506,7 @@ func TestManagedTemplateReplacementReusesObsoleteVMID(t *testing.T) {
 	group.Pool = "ci"
 	group.TemplateVMIDs = []int{9000}
 	group.TemplateStageMode = "required"
-	group.TemplateVMIDRange = "510000-510000"
+	group.TemplateVMIDRange = "510000-510001"
 	group.NamePrefix = "runner"
 	group.VMIDRange = "5000-5005"
 	group.Nodes = LaxStringList{"node2"}
@@ -1511,7 +1520,8 @@ func TestManagedTemplateReplacementReusesObsoleteVMID(t *testing.T) {
 		require.NoError(t, group.Shutdown(context.Background()))
 	}()
 
-	replacement := mock.snapshotVMs()[510000]
+	replacement := mock.snapshotVMs()[510001]
+	require.NotContains(t, mock.snapshotVMs(), 510000)
 	require.Equal(t, "runner-template-node2-9000", replacement.Name)
 	require.Equal(t, 1, replacement.Template)
 	require.Equal(t, "Managed staged template for node node2 from source template 9000\nsource-template-version=2", replacement.Description)

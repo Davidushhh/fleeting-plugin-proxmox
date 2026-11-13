@@ -65,6 +65,18 @@ type Version struct {
 	Release string `json:"release"`
 }
 
+type StorageVolume struct {
+	VolID  string `json:"volid"`
+	Parent string `json:"parent"`
+	VMID   int    `json:"vmid"`
+}
+
+func (c *Client) ListStorageVolumes(ctx context.Context, node, storage string) ([]StorageVolume, error) {
+	var volumes []StorageVolume
+	err := c.getWithQuery(ctx, path.Join("/nodes", node, "storage", storage, "content"), url.Values{"content": {"images"}}, &volumes)
+	return volumes, err
+}
+
 type ClusterResource struct {
 	ID         string  `json:"id"`
 	Type       string  `json:"type"`

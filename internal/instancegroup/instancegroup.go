@@ -90,6 +90,8 @@ type Group struct {
 	runCtx        context.Context
 	cancelRun     context.CancelFunc
 	provisionWg   sync.WaitGroup
+	templateWg    sync.WaitGroup
+	templateMu    sync.RWMutex
 	operationSeq  atomic.Uint64
 
 	mu sync.Mutex
@@ -98,6 +100,8 @@ type Group struct {
 	accepted         map[string]acceptedProvision
 	pendingByNode    map[string]pendingReservation
 	pendingVMIDs     map[int]struct{}
+	pendingTemplates map[int]int
+	pendingStages    map[string]int
 	cloneQuarantine  map[clonePlacementKey]time.Time
 	unavailableNodes map[string]bool
 	templatesByNode  map[string]templateChoice
@@ -135,6 +139,8 @@ type provisionPlan struct {
 	TemplateNode    string
 	TemplateVMID    int
 	TemplateStorage string
+	DiskDevice      string
+	CloneMode       string
 	Node            string
 	TargetStorage   string
 	VMID            int
@@ -218,6 +224,8 @@ func New(client *proxmoxclient.Client, log hclog.Logger, cfg Config, pool *ippoo
 		accepted:         map[string]acceptedProvision{},
 		pendingByNode:    map[string]pendingReservation{},
 		pendingVMIDs:     map[int]struct{}{},
+		pendingTemplates: map[int]int{},
+		pendingStages:    map[string]int{},
 		cloneQuarantine:  map[clonePlacementKey]time.Time{},
 		unavailableNodes: map[string]bool{},
 	}
@@ -279,7 +287,7 @@ func (g *Group) Init(ctx context.Context) error {
 	g.templatesByNode = templatesByNode
 	g.templateSizing = templateSizing
 	g.templateDisk = templateDisk
-	g.logEffectiveTopology()
+	g.logEffectiveTopology("init")
 
 	if err := g.cleanupPreexistingStopped(ctx, resources); err != nil {
 		return err
@@ -302,11 +310,19 @@ func (g *Group) Init(ctx context.Context) error {
 		}
 	}
 
-	if g.pool == nil {
-		return nil
+	if g.pool != nil {
+		if err := g.pool.Reconcile(ctx, active); err != nil {
+			return err
+		}
 	}
-
-	return g.pool.Reconcile(ctx, active)
+	if err := g.cleanupRetiredTemplates(ctx, nil); err != nil {
+		g.log.Warn("retired template cleanup failed", "phase", "template-stage", "error", err)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	g.startTemplateRefresh()
+	return nil
 }
 
 func (g *Group) cleanupPreexistingStopped(ctx context.Context, resources []proxmoxclient.ClusterResource) error {
@@ -431,6 +447,12 @@ func (g *Group) stageTemplates(ctx context.Context, templates []proxmoxclient.Cl
 	}
 
 	existingTemplates := make(map[string]existingManagedTemplate)
+	activeTemplates := make(map[string]int)
+	g.templateMu.RLock()
+	for node, choice := range g.templatesByNode {
+		activeTemplates[node] = choice.Resource.VMID
+	}
+	g.templateMu.RUnlock()
 	existingOrder := make([]existingManagedTemplate, 0)
 	existingArtifacts := make(map[string]existingManagedTemplate)
 	for _, artifact := range g.findManagedTemplateArtifacts(resources) {
@@ -446,12 +468,15 @@ func (g *Group) stageTemplates(ctx context.Context, templates []proxmoxclient.Cl
 			AllowPartialDelete: !artifact.Complete,
 		}
 		existingArtifacts[template.ID] = state
-		if artifact.Complete {
-			existingTemplates[managedTemplateKey(template.Node, template.SourceVMID)] = state
+		if artifact.Complete && shouldReuseManagedTemplate(sourceVersions[template.SourceVMID], state.Version) {
+			key := managedTemplateKey(template.Node, template.SourceVMID)
+			old, ok := existingTemplates[key]
+			if !ok || state.VMID == activeTemplates[template.Node] || (old.VMID != activeTemplates[template.Node] && state.VMID < old.VMID) {
+				existingTemplates[key] = state
+			}
 		}
 		existingOrder = append(existingOrder, state)
 	}
-	keepTemplates := map[string]ManagedTemplate{}
 	type stageRequest struct {
 		node   string
 		source templateChoice
@@ -462,13 +487,22 @@ func (g *Group) stageTemplates(ctx context.Context, templates []proxmoxclient.Cl
 		method managedTemplateStageMethod
 	}
 	stageRequests := make([]stageRequest, 0)
+	replacedSources := make(map[int]bool)
 
 	for _, node := range g.cfg.Nodes {
-		if _, ok := localTemplateByNode[node]; ok {
-			continue
+		sourceChoice, local := localTemplateByNode[node]
+		stageMethod := managedTemplateStageDirectClone
+		found := local
+		if local {
+			// Versioned fleets with a staging range also isolate the source node
+			// from edits to the gold template. Legacy unstaged layouts stay unchanged.
+			if g.cfg.TemplateVMIDMin == 0 || sourceVersions[sourceChoice.Resource.VMID] == "" {
+				continue
+			}
+			replacedSources[sourceChoice.Resource.VMID] = true
+		} else {
+			sourceChoice, stageMethod, found = selectStageSource(templates, localTemplateByNode, node)
 		}
-
-		sourceChoice, stageMethod, found := selectStageSource(templates, localTemplateByNode, node)
 		if !found {
 			if g.cfg.TemplateStageMode == "required" {
 				return nil, fmt.Errorf("node %s has no stageable template source; cross-node staging requires shared template storage or matching target storage", node)
@@ -481,7 +515,6 @@ func (g *Group) stageTemplates(ctx context.Context, templates []proxmoxclient.Cl
 		sourceVersion := sourceVersions[sourceChoice.Resource.VMID]
 		if existing, ok := existingTemplates[managedTemplateKey(node, sourceChoice.Resource.VMID)]; ok && shouldReuseManagedTemplate(sourceVersion, existing.Version) {
 			templates = append(templates, existing.Resource)
-			keepTemplates[existing.ID] = existing.ManagedTemplate
 			continue
 		}
 
@@ -497,11 +530,10 @@ func (g *Group) stageTemplates(ctx context.Context, templates []proxmoxclient.Cl
 		if resource.VMID <= 0 {
 			continue
 		}
-		// Obsolete managed template artifacts are deleted before new staging, so their VMIDs are reusable.
-		if _, ok := existingArtifacts[instanceID(resource.Node, resource.VMID)]; ok {
-			if _, keep := keepTemplates[instanceID(resource.Node, resource.VMID)]; !keep {
-				continue
-			}
+		// Only incomplete artifacts are removed before staging. Retired generations
+		// remain allocated until no provisioning task or linked disk depends on them.
+		if existing, ok := existingArtifacts[instanceID(resource.Node, resource.VMID)]; ok && existing.AllowPartialDelete {
+			continue
 		}
 		usedVMIDs[resource.VMID] = struct{}{}
 	}
@@ -527,7 +559,7 @@ func (g *Group) stageTemplates(ctx context.Context, templates []proxmoxclient.Cl
 	}
 
 	for _, existing := range existingOrder {
-		if _, keep := keepTemplates[existing.ID]; keep {
+		if !existing.AllowPartialDelete {
 			continue
 		}
 		g.log.Warn("deleting preexisting managed template", "phase", "template-stage", "template", existing.ID)
@@ -539,19 +571,29 @@ func (g *Group) stageTemplates(ctx context.Context, templates []proxmoxclient.Cl
 	for _, stagedPlan := range plans {
 		staged := stagedPlan.ManagedTemplate
 		source := byVMID[staged.SourceVMID]
-		if err := g.createManagedTemplate(ctx, source, staged, stagedPlan.method, sourceVersions[staged.SourceVMID]); err != nil {
-			g.cleanupFailedManagedTemplate(staged, source.Node)
-			return nil, err
-		}
-		resource, err := g.waitManagedTemplateResource(ctx, staged)
+		resource, err := g.prepareManagedTemplate(ctx, source, staged, stagedPlan.method, sourceVersions[staged.SourceVMID])
 		if err != nil {
-			g.cleanupFailedManagedTemplate(staged, source.Node)
 			return nil, err
 		}
 		templates = append(templates, resource)
 	}
+	for vmid, version := range sourceVersions {
+		config, err := g.client.GetVMConfig(ctx, byVMID[vmid].Node, vmid)
+		if err != nil {
+			return nil, err
+		}
+		if descriptionValue(config.Description, sourceTemplateVersionKey) != version {
+			return nil, fmt.Errorf("source template %d version changed while staging", vmid)
+		}
+	}
+	selected := make([]proxmoxclient.ClusterResource, 0, len(templates))
+	for _, template := range templates {
+		if !replacedSources[template.VMID] {
+			selected = append(selected, template)
+		}
+	}
 
-	return templates, nil
+	return selected, nil
 }
 
 func selectStageSource(templates []proxmoxclient.ClusterResource, choicesByNode map[string]templateChoice, targetNode string) (templateChoice, managedTemplateStageMethod, bool) {
@@ -596,17 +638,17 @@ func (g *Group) createManagedTemplate(ctx context.Context, source proxmoxclient.
 
 	mode := "full"
 	targetStorage := staged.Storage
-	if g.supportsLinkedClone(staged.Storage) {
+	if sourceVersion == "" && g.supportsLinkedClone(staged.Storage) {
 		mode = "linked"
 		targetStorage = ""
 	}
 
-	g.log.Info("staging managed template", "phase", "template-stage", "template", staged.ID, "source_vmid", source.VMID, "source_node", source.Node, "storage", staged.Storage, "clone_mode", mode)
+	g.log.Info("staging managed template", "phase", "template-stage", "template", staged.ID, "source_vmid", source.VMID, "source_version", sourceVersion, "source_node", source.Node, "storage", staged.Storage, "clone_mode", mode)
 
 	cloneCtx, cancel := context.WithTimeout(ctx, g.cfg.CloneTimeout)
 	defer cancel()
 
-	upid, err := g.client.CloneVM(cloneCtx, source.Node, source.VMID, proxmoxclient.CloneRequest{
+	upid, err := g.cloneStagedVM(cloneCtx, source, staged, proxmoxclient.CloneRequest{
 		NewID:         staged.VMID,
 		Name:          staged.Name,
 		TargetNode:    staged.Node,
@@ -653,7 +695,7 @@ func (g *Group) createManagedTemplate(ctx context.Context, source proxmoxclient.
 }
 
 func (g *Group) createManagedTemplateViaMigration(ctx context.Context, source proxmoxclient.ClusterResource, staged ManagedTemplate, sourceVersion string) error {
-	g.log.Info("staging managed template via migration", "phase", "template-stage", "template", staged.ID, "source_vmid", source.VMID, "source_node", source.Node, "storage", staged.Storage, "clone_mode", "full")
+	g.log.Info("staging managed template via migration", "phase", "template-stage", "template", staged.ID, "source_vmid", source.VMID, "source_version", sourceVersion, "source_node", source.Node, "storage", staged.Storage, "clone_mode", "full")
 
 	cloneCtx, cancel := context.WithTimeout(ctx, g.cfg.CloneTimeout)
 	defer cancel()
@@ -662,7 +704,7 @@ func (g *Group) createManagedTemplateViaMigration(ctx context.Context, source pr
 	sourceStaged.Node = source.Node
 	sourceStaged.ID = instanceID(source.Node, staged.VMID)
 
-	upid, err := g.client.CloneVM(cloneCtx, source.Node, source.VMID, proxmoxclient.CloneRequest{
+	upid, err := g.cloneStagedVM(cloneCtx, source, staged, proxmoxclient.CloneRequest{
 		NewID:         staged.VMID,
 		Name:          staged.Name,
 		TargetNode:    source.Node,
@@ -947,6 +989,8 @@ func (g *Group) List(ctx context.Context) ([]ManagedInstance, error) {
 }
 
 func (g *Group) MetricsSnapshot(ctx context.Context) (metrics.Snapshot, error) {
+	g.templateMu.RLock()
+	defer g.templateMu.RUnlock()
 	vmResources, err := g.client.ListClusterResources(ctx, "vm")
 	if err != nil {
 		return metrics.Snapshot{}, err
@@ -971,6 +1015,9 @@ func (g *Group) MetricsSnapshot(ctx context.Context) (metrics.Snapshot, error) {
 	nodePending := map[string]int{}
 	for node, pending := range g.pendingByNode {
 		nodePending[node] = pending.Count
+	}
+	for node, count := range g.pendingStages {
+		nodePending[node] += count
 	}
 	for id, state := range g.transient {
 		if state == provider.StateDeleting {
@@ -1329,6 +1376,7 @@ func (g *Group) Shutdown(ctx context.Context) error {
 
 	done := make(chan struct{})
 	go func() {
+		g.templateWg.Wait()
 		g.provisionWg.Wait()
 		close(done)
 	}()
@@ -1442,6 +1490,8 @@ func (g *Group) Get(ctx context.Context, id string) (ManagedInstance, error) {
 }
 
 func (g *Group) planIncrease(ctx context.Context, delta int, operationID string) ([]provisionPlan, error) {
+	g.templateMu.RLock()
+	defer g.templateMu.RUnlock()
 	vmResources, err := g.client.ListClusterResources(ctx, "vm")
 	if err != nil {
 		return nil, err
@@ -1523,7 +1573,7 @@ func (g *Group) planIncrease(ctx context.Context, delta int, operationID string)
 			break
 		}
 
-		plans = append(plans, provisionPlan{
+		plan := provisionPlan{
 			OperationID:     operationID,
 			TemplateNode:    targetNode.TemplateNode,
 			TemplateVMID:    targetNode.TemplateVMID,
@@ -1532,7 +1582,10 @@ func (g *Group) planIncrease(ctx context.Context, delta int, operationID string)
 			TargetStorage:   targetNode.TargetStorage,
 			VMID:            vmid,
 			Requirement:     req,
-		})
+			DiskDevice:      g.templateDisk,
+		}
+		plan.CloneMode = g.effectiveCloneMode(plan)
+		plans = append(plans, plan)
 		g.reservePlannedResources(states, targetNode, req)
 	}
 
@@ -1556,6 +1609,16 @@ func (g *Group) planIncrease(ctx context.Context, delta int, operationID string)
 }
 
 func (g *Group) provisionOne(ctx context.Context, plan provisionPlan) (string, error) {
+	if plan.DiskDevice == "" || plan.CloneMode == "" {
+		g.templateMu.RLock()
+		if plan.DiskDevice == "" {
+			plan.DiskDevice = g.templateDisk
+		}
+		if plan.CloneMode == "" {
+			plan.CloneMode = g.effectiveCloneMode(plan)
+		}
+		g.templateMu.RUnlock()
+	}
 	if err := g.placement.Check(plan.Node); err != nil {
 		return "", err
 	}
@@ -1620,7 +1683,7 @@ func (g *Group) provisionOne(ctx context.Context, plan provisionPlan) (string, e
 			return err
 		}
 		log.Info("clone started", "phase", "clone")
-		effectiveMode := g.effectiveCloneMode(plan)
+		effectiveMode := plan.CloneMode
 		targetStorage := plan.TargetStorage
 		fullClone := effectiveMode == "full"
 		if effectiveMode == "linked" {
@@ -1714,8 +1777,8 @@ func (g *Group) provisionOne(ctx context.Context, plan provisionPlan) (string, e
 
 	if g.cfg.VMDiskMB > 0 {
 		resizeStart := time.Now()
-		log.Info("resize started", "phase", "resize", "disk_device", g.templateDisk, "disk_mb", g.cfg.VMDiskMB)
-		upid, err = g.client.ResizeVMDisk(cloneCtx, plan.Node, plan.VMID, g.templateDisk, g.cfg.VMDiskMB)
+		log.Info("resize started", "phase", "resize", "disk_device", plan.DiskDevice, "disk_mb", g.cfg.VMDiskMB)
+		upid, err = g.client.ResizeVMDisk(cloneCtx, plan.Node, plan.VMID, plan.DiskDevice, g.cfg.VMDiskMB)
 		if err != nil {
 			log.Error("resize failed", "phase", "resize", "duration", humanDuration(resizeStart), "error", err)
 			g.reportPlanProblem(plan, "resize_failed", metrics.ProblemRecent, "resize", err, time.Time{})
@@ -2351,6 +2414,10 @@ func (g *Group) registerPendingPlans(plans []provisionPlan) {
 		}
 		g.pendingByNode[plan.Node] = pending
 		g.pendingVMIDs[plan.VMID] = struct{}{}
+		if g.pendingTemplates == nil {
+			g.pendingTemplates = make(map[int]int)
+		}
+		g.pendingTemplates[plan.TemplateVMID]++
 	}
 }
 
@@ -2383,6 +2450,11 @@ func (g *Group) releasePendingPlan(plan provisionPlan) {
 	}
 
 	delete(g.pendingVMIDs, plan.VMID)
+	if g.pendingTemplates[plan.TemplateVMID] <= 1 {
+		delete(g.pendingTemplates, plan.TemplateVMID)
+	} else {
+		g.pendingTemplates[plan.TemplateVMID]--
+	}
 }
 
 func (g *Group) acceptProvision(plan provisionPlan) {
@@ -2591,7 +2663,7 @@ func extractStorageName(value string) (string, error) {
 	return storage, nil
 }
 
-func (g *Group) logEffectiveTopology() {
+func (g *Group) logEffectiveTopology(phase string) {
 	nodes := append([]string(nil), g.cfg.Nodes...)
 	for _, node := range nodes {
 		choice, ok := g.templatesByNode[node]
@@ -2614,7 +2686,7 @@ func (g *Group) logEffectiveTopology() {
 
 		g.log.Info(
 			"validated node topology",
-			"phase", "init",
+			"phase", phase,
 			"node", node,
 			"template_vmid", choice.Resource.VMID,
 			"template_node", choice.Resource.Node,

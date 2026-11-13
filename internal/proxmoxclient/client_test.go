@@ -123,6 +123,23 @@ func TestSetVMConfigBalloon(t *testing.T) {
 	}
 }
 
+func TestListStorageVolumesIncludesLinkedParent(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		require.Equal(t, "/api2/json/nodes/node1/storage/fast/content", r.URL.Path)
+		require.Equal(t, "images", r.URL.Query().Get("content"))
+		_, _ = w.Write([]byte(`{"data":[{"volid":"fast:base-100-disk-0","vmid":100},{"volid":"fast:vm-101-disk-0","vmid":101,"parent":"fast:base-100-disk-0"}]}`))
+	}))
+	defer server.Close()
+	client, err := New(Config{BaseURL: server.URL})
+	require.NoError(t, err)
+	defer client.Close()
+	volumes, err := client.ListStorageVolumes(context.Background(), "node1", "fast")
+	require.NoError(t, err)
+	require.Len(t, volumes, 2)
+	require.Equal(t, 100, volumes[0].VMID)
+	require.Equal(t, volumes[0].VolID, volumes[1].Parent)
+}
+
 func TestDecodeResponseIncludesProxmoxStatusMessage(t *testing.T) {
 	resp := &http.Response{
 		StatusCode: http.StatusInternalServerError,

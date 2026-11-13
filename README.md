@@ -202,7 +202,38 @@ If you want the fleet to rebuild staged templates after changing a gold template
 template-version=2
 ```
 
-When `template-version` is absent, existing staged templates are reused as-is. When it changes, the plugin rebuilds the affected staged templates from the updated gold template.
+When `template-version` is absent, existing staged templates are reused as-is.
+The plugin checks sources every five minutes; a version change no longer requires
+a plugin or Runner restart. It prepares the new generation before atomically
+switching new provisioning requests. Already planned requests retain their source,
+clone mode, and disk device. Running runner VMs are not replaced.
+
+Versioned staged templates are full copies, independent of the gold template's
+disks. When a staging VMID range is configured, versioned sources also get managed
+copies on their own nodes, rather than being used directly for runner clones.
+Layouts without staging (`template_stage_mode = "off"`, or a local source without
+a staging range) continue to use the original templates directly.
+
+Reserve enough free VMIDs in `template_vmid_range` and storage for two generations
+on the staged nodes. If preparation fails or capacity is insufficient, the current
+generation stays available and the next poll retries. Completed parts of a new
+generation are reused. More space is needed if linked clones retain several older
+versions. Bump the version only after the image is ready; if
+`clone_snapshot` is configured, the selected snapshot must contain the new image.
+
+Retired templates are removed once no pending provisioning request references them
+and the storage content API reports no linked child volumes. Running and stopped
+linked clones both retain their base. Missing permissions, failed inventory reads,
+or an incomplete inventory defer removal until a later poll. Retired generations
+are also reconciled after restart. Source templates themselves are never deleted.
+The existing storage audit privileges must allow
+`GET /nodes/{node}/storage/{storage}/content?content=images`.
+
+Live staging respects node drain and the clone concurrency limit. An already running
+staging operation appears as pending work and prevents drain from reporting `EMPTY`
+until staging or rollback finishes; cleanup on drained nodes is deferred.
+Refresh failures are logged and reported as `template_refresh_failed`,
+which resolves after a successful poll.
 
 ### Required RBAC groups
 
