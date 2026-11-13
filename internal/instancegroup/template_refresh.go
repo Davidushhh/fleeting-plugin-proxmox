@@ -101,79 +101,123 @@ func (g *Group) runTemplateRefresh(ticks <-chan time.Time) {
 }
 
 func (g *Group) refreshTemplates(ctx context.Context) error {
-	resources, err := g.client.ListClusterResources(ctx, "vm")
+	topology, err := g.prepareTemplateTopology(ctx)
 	if err != nil {
 		return err
+	}
+	if err := g.activateTemplateTopology(ctx, topology, "template-stage"); err != nil {
+		return err
+	}
+	return g.cleanupRetiredTemplates(ctx, nil)
+}
+
+type templateTopology struct {
+	resources      []proxmoxclient.ClusterResource
+	templates      map[string]templateChoice
+	sizing         proxmoxclient.ClusterResource
+	disk           string
+	storageNodes   map[string]map[string]struct{}
+	storageShared  map[string]bool
+	storagePlugins map[string]string
+}
+
+func (g *Group) prepareTemplateTopology(ctx context.Context) (templateTopology, error) {
+	resources, err := g.client.ListClusterResources(ctx, "vm")
+	if err != nil {
+		return templateTopology{}, err
 	}
 	templates, err := g.findTemplates(resources)
 	if err != nil {
-		return err
+		return templateTopology{}, err
 	}
-	versions := make(map[int]string, len(templates))
-	for _, template := range templates {
-		config, err := g.client.GetVMConfig(ctx, template.Node, template.VMID)
-		if err != nil {
-			return err
+	g.templateMu.RLock()
+	live := g.templatesByNode != nil
+	g.templateMu.RUnlock()
+	if live {
+		versions := make(map[int]string, len(templates))
+		for _, template := range templates {
+			config, err := g.client.GetVMConfig(ctx, template.Node, template.VMID)
+			if err != nil {
+				return templateTopology{}, err
+			}
+			versions[template.VMID] = descriptionValue(config.Description, sourceTemplateVersionKey)
 		}
-		versions[template.VMID] = descriptionValue(config.Description, sourceTemplateVersionKey)
-	}
-	// Reclaim unused older generations before allocation, but retain completed
-	// pieces of the desired generation so a partially failed staging can resume.
-	if err := g.cleanupRetiredTemplates(ctx, versions); err != nil {
-		g.log.Warn("retired template cleanup failed", "phase", "template-stage", "error", err)
+		// Keep the active generation and completed parts of the desired generation.
+		if err := g.cleanupRetiredTemplates(ctx, versions); err != nil {
+			g.log.Warn("retired template cleanup failed", "phase", "template-stage", "error", err)
+		}
 	}
 	storages, err := g.client.ListClusterResources(ctx, "storage")
 	if err != nil {
-		return err
+		return templateTopology{}, err
 	}
 	shared := indexSharedStorages(storages)
 	nodes, err := g.loadTemplateStorageNodes(ctx, templates, storages)
 	if err != nil {
-		return err
+		return templateTopology{}, err
 	}
 	if g.cfg.TemplateStageMode != "off" {
-		for _, node := range g.cfg.Nodes {
-			if err := g.placement.Check(node); err != nil {
-				return err
+		if live {
+			// Initial staging precedes control registration; live staging must
+			// wait for initial synchronization and respect maintenance drains.
+			for _, node := range g.cfg.Nodes {
+				if err := g.placement.Check(node); err != nil {
+					return templateTopology{}, err
+				}
 			}
 		}
 		templates, err = g.stageTemplates(ctx, templates, nodes, shared)
 		if err != nil {
-			return err
+			return templateTopology{}, err
 		}
 		nodes, err = g.loadTemplateStorageNodes(ctx, templates, storages)
 		if err != nil {
-			return err
+			return templateTopology{}, err
 		}
 	}
 	choices, sizing, disk, err := g.resolveNodeTemplates(ctx, templates, nodes, shared)
 	if err != nil {
-		return err
+		return templateTopology{}, err
 	}
-	if err := ctx.Err(); err != nil {
-		return err
-	}
+	return templateTopology{
+		resources:      resources,
+		templates:      choices,
+		sizing:         sizing,
+		disk:           disk,
+		storageNodes:   indexStorageNodes(storages),
+		storageShared:  shared,
+		storagePlugins: indexStoragePlugins(storages),
+	}, nil
+}
+
+func (g *Group) activateTemplateTopology(ctx context.Context, topology templateTopology, phase string) error {
 	// Publication is atomic with planning; plans retain their original source and
 	// disk device until provisioning finishes. Preparation never holds this lock.
 	g.templateMu.Lock()
+	defer g.templateMu.Unlock()
 	if err := ctx.Err(); err != nil {
-		g.templateMu.Unlock()
 		return err
 	}
-	changed := disk != g.templateDisk || sizing.MaxMem != g.templateSizing.MaxMem || sizing.MaxCPU != g.templateSizing.MaxCPU || sizing.MaxDisk != g.templateSizing.MaxDisk
-	for node, choice := range choices {
+	initial := g.templatesByNode == nil
+	changed := topology.disk != g.templateDisk ||
+		topology.sizing.MaxMem != g.templateSizing.MaxMem ||
+		topology.sizing.MaxCPU != g.templateSizing.MaxCPU ||
+		topology.sizing.MaxDisk != g.templateSizing.MaxDisk ||
+		len(topology.templates) != len(g.templatesByNode)
+	for node, choice := range topology.templates {
 		old := g.templatesByNode[node]
 		changed = changed || old.Resource.VMID != choice.Resource.VMID || old.Resource.Node != choice.Resource.Node
 	}
-	g.templatesByNode = choices
-	g.templateSizing, g.templateDisk = sizing, disk
-	g.storageNodes, g.storageShared, g.storagePlugins = indexStorageNodes(storages), shared, indexStoragePlugins(storages)
-	if changed {
-		g.log.Info("new template generation activated", "phase", "template-stage")
-		g.logEffectiveTopology("template-stage")
+	g.templatesByNode = topology.templates
+	g.templateSizing, g.templateDisk = topology.sizing, topology.disk
+	g.storageNodes, g.storageShared, g.storagePlugins = topology.storageNodes, topology.storageShared, topology.storagePlugins
+	if initial || changed {
+		if !initial {
+			g.log.Info("new template generation activated", "phase", phase)
+		}
+		g.logEffectiveTopology(phase)
 	}
-	g.templateMu.Unlock()
-	return g.cleanupRetiredTemplates(ctx, nil)
+	return nil
 }
 
 func (g *Group) cleanupRetiredTemplates(ctx context.Context, preparing map[int]string) error {

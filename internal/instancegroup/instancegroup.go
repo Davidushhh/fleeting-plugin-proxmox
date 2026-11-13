@@ -239,57 +239,21 @@ func (g *Group) Init(ctx context.Context) error {
 		return fmt.Errorf("verify api connectivity: %w", err)
 	}
 
-	resources, err := g.client.ListClusterResources(ctx, "vm")
-	if err != nil {
-		return err
-	}
-	templateResources, err := g.findTemplates(resources)
-	if err != nil {
-		return err
-	}
-
-	storageResources, err := g.client.ListClusterResources(ctx, "storage")
-	if err != nil {
-		return err
-	}
-	storageNodes := indexStorageNodes(storageResources)
-	storageShared := indexSharedStorages(storageResources)
-
 	for _, node := range g.cfg.Nodes {
 		if _, err := g.client.GetNodeStatus(ctx, node); err != nil {
 			return fmt.Errorf("verify node %s: %w", node, err)
 		}
 	}
 
-	templateStorageNodes, err := g.loadTemplateStorageNodes(ctx, templateResources, storageResources)
+	topology, err := g.prepareTemplateTopology(ctx)
 	if err != nil {
 		return err
 	}
-
-	if g.cfg.TemplateStageMode != "off" {
-		templateResources, err = g.stageTemplates(ctx, templateResources, templateStorageNodes, storageShared)
-		if err != nil {
-			return err
-		}
-		templateStorageNodes, err = g.loadTemplateStorageNodes(ctx, templateResources, storageResources)
-		if err != nil {
-			return err
-		}
-	}
-
-	templatesByNode, templateSizing, templateDisk, err := g.resolveNodeTemplates(ctx, templateResources, templateStorageNodes, storageShared)
-	if err != nil {
+	if err := g.activateTemplateTopology(ctx, topology, "init"); err != nil {
 		return err
 	}
-	g.storageNodes = storageNodes
-	g.storageShared = storageShared
-	g.storagePlugins = indexStoragePlugins(storageResources)
-	g.templatesByNode = templatesByNode
-	g.templateSizing = templateSizing
-	g.templateDisk = templateDisk
-	g.logEffectiveTopology("init")
 
-	if err := g.cleanupPreexistingStopped(ctx, resources); err != nil {
+	if err := g.cleanupPreexistingStopped(ctx, topology.resources); err != nil {
 		return err
 	}
 

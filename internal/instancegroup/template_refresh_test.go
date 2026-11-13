@@ -217,6 +217,21 @@ func TestTemplateRefreshKeepsPlannedSourceUntilProvisioningFinishes(t *testing.T
 	require.NotContains(t, api.vms, 410000)
 }
 
+func TestPreparedTemplateTopologyRequiresExplicitActivation(t *testing.T) {
+	g, api := newRefreshGroup(t)
+	api.updateSource()
+	topology, err := g.prepareTemplateTopology(context.Background())
+	require.NoError(t, err)
+	require.Equal(t, 410000, g.templatesByNode["node2"].Resource.VMID)
+	require.Equal(t, 410001, topology.templates["node2"].Resource.VMID)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	require.ErrorIs(t, g.activateTemplateTopology(ctx, topology, "template-stage"), context.Canceled)
+	require.Equal(t, 410000, g.templatesByNode["node2"].Resource.VMID)
+	require.NoError(t, g.activateTemplateTopology(context.Background(), topology, "template-stage"))
+	require.Equal(t, 410001, g.templatesByNode["node2"].Resource.VMID)
+}
+
 func TestTemplateRefreshRetainsLinkedParentAndRetriesInventoryFailure(t *testing.T) {
 	g, api := newRefreshGroup(t)
 	api.mu.Lock()
