@@ -703,6 +703,13 @@ func (c *Client) StopVM(ctx context.Context, node string, vmid int) (string, err
 	return c.postString(ctx, path.Join("/nodes", node, "qemu", fmt.Sprintf("%d", vmid), "status", "stop"), nil)
 }
 
+func (c *Client) ShutdownVM(ctx context.Context, node string, vmid, timeoutSeconds int) (string, error) {
+	form := url.Values{}
+	form.Set("timeout", strconv.Itoa(timeoutSeconds))
+	form.Set("forceStop", "0")
+	return c.postString(ctx, path.Join("/nodes", node, "qemu", fmt.Sprintf("%d", vmid), "status", "shutdown"), form)
+}
+
 func (c *Client) SuspendVM(ctx context.Context, node string, vmid int) (string, error) {
 	return c.postString(ctx, path.Join("/nodes", node, "qemu", fmt.Sprintf("%d", vmid), "status", "suspend"), nil)
 }

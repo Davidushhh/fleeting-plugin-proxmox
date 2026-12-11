@@ -136,7 +136,7 @@ With `template_stage_mode` enabled, the plugin works around the Proxmox limitati
 | `task_poll_interval` | duration string | no | `2s` | Poll interval for Proxmox async task completion. |
 | `clone_timeout` | duration string | no | `10m` | Timeout for clone operations. |
 | `start_timeout` | duration string | no | `5m` | Timeout for VM start and readiness wait. |
-| `shutdown_timeout` | duration string | no | `2m` | Timeout for stop-and-delete task completion during instance removal. |
+| `shutdown_timeout` | duration string | no | `2m` | Overall VM stop timeout during removal. In DHCP mode, includes up to 15 seconds for graceful shutdown followed by forced stop if necessary. Static mode uses forced stop directly. |
 | `api_retry_max_elapsed` | duration string | no | `30s` | Time budget for retrying an idempotent Proxmox API read (task polling, config/status/list) through transient network/DNS/5xx failures. `0` disables retries. Prevents a brief blip from being mistaken for a clone failure and from stranding a VM during rollback. |
 | `metrics_socket` | path string | no |  | Unix socket used to publish metrics snapshots to a local `metrics-exporter` process. Empty disables metrics. |
 | `metrics_interval` | duration string | no | `15s` when `metrics_socket` is set | Interval for publishing metrics snapshots. |
@@ -519,4 +519,5 @@ See [`examples/docker-autoscaler.config.toml`](/workspace/fleeting-plugin-proxmo
 - `network_mode = "dhcp"` skips the local IP allocator and requires the guest agent to report the acquired address.
 - Guest-agent IP discovery ignores container interfaces named `docker0`, `br-<12 lowercase hex digits>` and `veth*`. IPv4 addresses in `172.16.0.0/12` on other interfaces remain valid. Custom container bridge names are not detected automatically.
 - Managed VMs that are stopped outside active provisioning or another plugin operation are deleted during reconciliation so Runner can replace them. Cleanup failures are reported and retried on the next reconciliation. Suspended VMs are not treated as stopped.
+- In DHCP mode, before deleting a running VM (including provisioning rollback), the plugin attempts graceful shutdown for up to 15 seconds, then falls back to forced stop within `shutdown_timeout`. This gives the guest DHCP client a chance to release its lease, but release is not guaranteed. Static mode uses forced stop directly.
 - For `docker-autoscaler`, the template VM must already contain a working Docker Engine configuration suitable for GitLab Runner.

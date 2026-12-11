@@ -128,6 +128,7 @@ var linkedClonePluginTypes = map[string]struct{}{
 const (
 	managedByTag                = "managed-by-fleeting-plugin-proxmox"
 	cloneCollisionQuarantineTTL = 30 * time.Minute
+	gracefulShutdownTimeout     = 15 * time.Second
 )
 
 type clonePlacementKey struct {
@@ -1934,7 +1935,9 @@ func (g *Group) safeDestroyProvisioningVM(ctx context.Context, node string, vmid
 }
 
 func (g *Group) ensureVMStopped(ctx context.Context, node string, vmid int) error {
-	status, err := g.client.GetVMStatus(ctx, node, vmid)
+	stopCtx, stopCancel := context.WithTimeout(ctx, g.cfg.ShutdownTimeout)
+	defer stopCancel()
+	status, err := g.client.GetVMStatus(stopCtx, node, vmid)
 	if err != nil {
 		if errors.Is(err, proxmoxclient.ErrNotFound) {
 			return nil
@@ -1945,8 +1948,33 @@ func (g *Group) ensureVMStopped(ctx context.Context, node string, vmid int) erro
 		return nil
 	}
 
-	stopCtx, stopCancel := context.WithTimeout(ctx, g.cfg.ShutdownTimeout)
-	defer stopCancel()
+	if g.cfg.NetworkMode == "dhcp" {
+		graceCtx, graceCancel := context.WithTimeout(stopCtx, gracefulShutdownTimeout)
+		upid, shutdownErr := g.client.ShutdownVM(graceCtx, node, vmid, int(gracefulShutdownTimeout/time.Second))
+		if shutdownErr == nil {
+			shutdownErr = g.client.WaitForTask(graceCtx, node, upid, g.cfg.TaskPollInterval)
+		}
+		graceCancel()
+		if err := stopCtx.Err(); err != nil {
+			return err
+		}
+
+		// Even a failed/timed-out shutdown request may have stopped the guest.
+		status, statusErr := g.client.GetVMStatus(stopCtx, node, vmid)
+		if errors.Is(statusErr, proxmoxclient.ErrNotFound) || (statusErr == nil && status.Status == "stopped") {
+			return nil
+		}
+		if err := stopCtx.Err(); err != nil {
+			return err
+		}
+		if shutdownErr == nil {
+			shutdownErr = statusErr
+			if shutdownErr == nil {
+				shutdownErr = fmt.Errorf("VM is still %s", status.Status)
+			}
+		}
+		g.log.Warn("graceful shutdown incomplete, forcing stop", "phase", "stop", "instance", instanceID(node, vmid), "error", shutdownErr)
+	}
 	upid, stopErr := g.client.StopVM(stopCtx, node, vmid)
 	if stopErr != nil {
 		return stopErr

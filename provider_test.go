@@ -404,13 +404,19 @@ func (m *mockProxmox) handler(t *testing.T) http.Handler {
 			m.taskNode["UPID:start"] = "node1"
 			write("UPID:start")
 			return
-		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api2/json/nodes/") && strings.Contains(r.URL.Path, "/qemu/") && strings.HasSuffix(r.URL.Path, "/status/stop"):
+		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api2/json/nodes/") && strings.Contains(r.URL.Path, "/qemu/") && (strings.HasSuffix(r.URL.Path, "/status/stop") || strings.HasSuffix(r.URL.Path, "/status/shutdown")):
 			vmid := extractVMID(r.URL.Path)
+			operation := path.Base(r.URL.Path)
+			if operation == "shutdown" {
+				require.NoError(t, r.ParseForm())
+				require.Equal(t, "15", r.PostForm.Get("timeout"))
+				require.Equal(t, "0", r.PostForm.Get("forceStop"))
+			}
 			vm := m.vms[vmid]
 			vm.Status = "stopped"
 			m.vms[vmid] = vm
-			m.taskNode["UPID:stop"] = "node1"
-			write("UPID:stop")
+			m.taskNode["UPID:"+operation] = "node1"
+			write("UPID:" + operation)
 			return
 		case r.Method == http.MethodPost && strings.HasPrefix(r.URL.Path, "/api2/json/nodes/") && strings.Contains(r.URL.Path, "/qemu/") && strings.HasSuffix(r.URL.Path, "/template"):
 			if m.failConvert {
