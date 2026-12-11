@@ -250,6 +250,24 @@ func TestVMMinMemoryConfig(t *testing.T) {
 	}
 }
 
+func TestNetworkBridgeConfig(t *testing.T) {
+	for _, bridge := range []string{"", "vmbr1", "vnet_ci", "br-ci.42", "vmbr1,tag=42", "bridge=vmbr1", "vmbr 1", "vmbr1\n"} {
+		t.Run(bridge, func(t *testing.T) {
+			cfg := validStaticConfig(t)
+			data, err := json.Marshal(map[string]string{"network_bridge": bridge})
+			require.NoError(t, err)
+			require.NoError(t, json.Unmarshal(data, &cfg))
+			require.Equal(t, bridge, cfg.NetworkBridge)
+			err = cfg.validate(provider.Settings{})
+			if bridge == "vmbr1,tag=42" || bridge == "bridge=vmbr1" || bridge == "vmbr 1" || bridge == "vmbr1\n" {
+				require.ErrorContains(t, err, "network_bridge")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
 func TestReserveValuesMustBeNonNegative(t *testing.T) {
 	t.Parallel()
 

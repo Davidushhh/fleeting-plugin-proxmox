@@ -146,6 +146,7 @@ With `template_stage_mode` enabled, the plugin works around the Proxmox limitati
 | Option | Type | Required | Default | Notes |
 | --- | --- | --- | --- | --- |
 | `network_mode` | enum | yes | `static` | One of `static` or `dhcp`. |
+| `network_bridge` | string | no | template value | Override the bridge of `net0` on newly provisioned VMs, e.g. `vmbr1`. Preserves the cloned MAC, model, VLAN, firewall and other NIC options. Requires `net0` in the template. Applies to both static and DHCP networking; existing VMs are not changed. |
 | `ci_user` | string | no |  | Optional Cloud-Init login user. Also becomes the default SSH username returned by the plugin. |
 | `ci_ssh_keys` | string or list | no |  | Optional public SSH keys. |
 | `nameserver` | string or list | no |  | Optional DNS servers. |
@@ -262,6 +263,7 @@ One practical way to split Proxmox privileges for this plugin is into three role
   - `VM.Config.Disk`
   - `VM.Config.Options`
   - `VM.Config.Cloudinit`
+  - `VM.Config.Network` (when using `network_bridge`)
   - `VM.PowerMgmt`
   - `VM.Monitor`
 
@@ -278,7 +280,7 @@ Notes:
 - `VM.GuestAgent.Audit` is required on Proxmox VE 9 for guest-agent IP discovery
 - `Sys.Audit` is retained in the pool role for practical compatibility across PVE 8 and 9 deployments
 - `SDN.Use` is required on the `localnetwork/<bridge>` path used by the template NIC
-- the plugin does not configure the VM bridge; bridge and SDN attachment come from the template NIC
+- bridge and SDN attachment come from the template NIC unless `network_bridge` overrides the bridge of `net0`; grant `SDN.Use` on the selected bridge as well
 - if `template_stage_mode` is enabled, the same pool role also needs access to create, convert, and delete the managed staged templates inside the configured `template_vmid_range`
 
 ### Node reserve semantics

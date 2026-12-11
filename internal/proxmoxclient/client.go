@@ -233,6 +233,7 @@ type VMConfig struct {
 	Tags         string            `json:"tags"`
 	Description  string            `json:"description"`
 	IPConfig0    string            `json:"ipconfig0"`
+	Net0         string            `json:"net0"`
 	BootDisk     string            `json:"bootdisk"`
 	SCSI0        string            `json:"scsi0"`
 	VirtIO0      string            `json:"virtio0"`
@@ -405,6 +406,7 @@ type MigrateRequest struct {
 
 type SetConfigRequest struct {
 	CloudInitInterface string
+	NetworkBridge      string
 	Tags               []string
 	Description        string
 	IPConfig           string
@@ -612,6 +614,28 @@ func (c *Client) MigrateVM(ctx context.Context, sourceNode string, vmid int, req
 
 func (c *Client) SetVMConfig(ctx context.Context, node string, vmid int, req SetConfigRequest) (string, error) {
 	form := url.Values{}
+	if req.NetworkBridge != "" {
+		config, err := c.GetVMConfig(ctx, node, vmid)
+		if err != nil {
+			return "", fmt.Errorf("read net0 of %s/%d: %w", node, vmid, err)
+		}
+		if config.Net0 == "" {
+			return "", fmt.Errorf("cannot set network_bridge: VM %s/%d has no net0 device", node, vmid)
+		}
+		// PVE network devices are property strings; preserve the cloned MAC and all other options.
+		options := strings.Split(config.Net0, ",")
+		found := false
+		for i, option := range options {
+			if strings.HasPrefix(option, "bridge=") {
+				options[i] = "bridge=" + req.NetworkBridge
+				found = true
+			}
+		}
+		if !found {
+			options = append(options, "bridge="+req.NetworkBridge)
+		}
+		form.Set("net0", strings.Join(options, ","))
+	}
 	form.Set("tags", strings.Join(req.Tags, ";"))
 	form.Set("description", req.Description)
 	if req.MemoryMB > 0 {

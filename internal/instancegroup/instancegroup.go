@@ -48,6 +48,7 @@ type Config struct {
 	DescriptionTemplate          string
 	CloudInitInterface           string
 	NetworkMode                  string
+	NetworkBridge                string
 	CIUser                       string
 	NameServers                  []string
 	SearchDomain                 string
@@ -1711,6 +1712,7 @@ func (g *Group) provisionOne(ctx context.Context, plan provisionPlan) (string, e
 	log.Info("config started", "phase", "config")
 	upid, err := g.client.SetVMConfig(cloneCtx, plan.Node, plan.VMID, proxmoxclient.SetConfigRequest{
 		CloudInitInterface: g.cfg.CloudInitInterface,
+		NetworkBridge:      g.cfg.NetworkBridge,
 		Tags:               g.cfg.MandatoryTags,
 		Description:        description,
 		IPConfig:           ipConfig,

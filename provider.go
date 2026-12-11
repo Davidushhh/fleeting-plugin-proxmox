@@ -143,6 +143,7 @@ func (g *InstanceGroup) Init(ctx context.Context, log hclog.Logger, settings pro
 			DescriptionTemplate:          g.DescriptionTemplate,
 			CloudInitInterface:           "ipconfig0",
 			NetworkMode:                  g.NetworkMode,
+			NetworkBridge:                g.NetworkBridge,
 			CIUser:                       g.CIUser,
 			NameServers:                  g.NameServers,
 			SearchDomain:                 g.SearchDomain,

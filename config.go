@@ -86,11 +86,12 @@ type pluginConfig struct {
 	MetricsSocket      string `json:"metrics_socket"`
 	MetricsInterval    string `json:"metrics_interval"`
 
-	NetworkMode  string        `json:"network_mode"`
-	CIUser       string        `json:"ci_user"`
-	CISSHKeys    LaxStringList `json:"ci_ssh_keys"`
-	NameServers  LaxStringList `json:"nameserver"`
-	SearchDomain string        `json:"searchdomain"`
+	NetworkMode   string        `json:"network_mode"`
+	NetworkBridge string        `json:"network_bridge"`
+	CIUser        string        `json:"ci_user"`
+	CISSHKeys     LaxStringList `json:"ci_ssh_keys"`
+	NameServers   LaxStringList `json:"nameserver"`
+	SearchDomain  string        `json:"searchdomain"`
 
 	IPPoolNetwork       string        `json:"ip_pool_network"`
 	IPPoolGateway       string        `json:"ip_pool_gateway"`
@@ -324,6 +325,9 @@ func (c *pluginConfig) validate(settings provider.Settings) error {
 	}
 	if c.NetworkMode != "static" && c.NetworkMode != "dhcp" {
 		errs = append(errs, fmt.Errorf("invalid network_mode: %s", c.NetworkMode))
+	}
+	if strings.ContainsAny(c.NetworkBridge, ",= \t\r\n") {
+		errs = append(errs, fmt.Errorf("network_bridge must be a bridge name without whitespace, commas or equals signs"))
 	}
 	if c.Scheduler != "balanced" && c.Scheduler != "most_free_ram" && c.Scheduler != "most_free_cpu" && c.Scheduler != "round_robin" {
 		errs = append(errs, fmt.Errorf("invalid scheduler: %s", c.Scheduler))

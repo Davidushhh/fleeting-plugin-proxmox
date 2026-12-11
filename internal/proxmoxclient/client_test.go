@@ -123,6 +123,58 @@ func TestSetVMConfigBalloon(t *testing.T) {
 	}
 }
 
+func TestSetVMConfigNetworkBridge(t *testing.T) {
+	for _, tc := range []struct {
+		name, bridge, net0, want, wantError string
+		getStatus                           int
+	}{
+		{name: "omitted", net0: "virtio=02:00:00:00:00:01,bridge=vmbr0"},
+		{name: "replace", bridge: "vmbr1", net0: "virtio=02:00:00:00:00:01,bridge=vmbr0,tag=42,firewall=1,queues=4,rate=10,link_down=0", want: "virtio=02:00:00:00:00:01,bridge=vmbr1,tag=42,firewall=1,queues=4,rate=10,link_down=0"},
+		{name: "append", bridge: "vnet1", net0: "e1000=02:00:00:00:00:02,firewall=1", want: "e1000=02:00:00:00:00:02,firewall=1,bridge=vnet1"},
+		{name: "missing device", bridge: "vmbr1", wantError: "has no net0 device"},
+		{name: "read failure", bridge: "vmbr1", getStatus: 503, wantError: "read net0 of node1/100"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gets, posts int
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				require.Equal(t, "/api2/json/nodes/node1/qemu/100/config", r.URL.Path)
+				if r.Method == http.MethodGet {
+					gets++
+					if tc.getStatus != 0 {
+						w.WriteHeader(tc.getStatus)
+					}
+					require.NoError(t, json.NewEncoder(w).Encode(map[string]any{"data": map[string]string{"net0": tc.net0}}))
+					return
+				}
+				require.Equal(t, http.MethodPost, r.Method)
+				posts++
+				require.NoError(t, r.ParseForm())
+				require.Equal(t, tc.bridge != "", r.PostForm.Has("net0"))
+				require.Equal(t, tc.want, r.PostForm.Get("net0"))
+				require.False(t, r.PostForm.Has("net1"))
+				_, _ = w.Write([]byte(`{"data":"UPID:config"}`))
+			}))
+			defer server.Close()
+			client, err := New(Config{BaseURL: server.URL})
+			require.NoError(t, err)
+			defer client.Close()
+			_, err = client.SetVMConfig(context.Background(), "node1", 100, SetConfigRequest{NetworkBridge: tc.bridge})
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+				require.Zero(t, posts)
+			} else {
+				require.NoError(t, err)
+				require.Equal(t, 1, posts)
+			}
+			if tc.bridge == "" {
+				require.Zero(t, gets, "default behavior must not add a config read")
+			} else {
+				require.Equal(t, 1, gets)
+			}
+		})
+	}
+}
+
 func TestListStorageVolumesIncludesLinkedParent(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		require.Equal(t, "/api2/json/nodes/node1/storage/fast/content", r.URL.Path)

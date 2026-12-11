@@ -36,6 +36,7 @@ type mockVM struct {
 	Status      string
 	Template    int
 	IPConfig    string
+	Net0        string
 	DHCPIP      string
 	BootDisk    string
 	DiskDef     string
@@ -326,6 +327,7 @@ func (m *mockProxmox) handler(t *testing.T) http.Handler {
 				MinMemoryMB: m.template.MinMemoryMB,
 				CPUCores:    m.template.CPUCores,
 				DiskMB:      m.template.DiskMB,
+				Net0:        m.template.Net0,
 			}
 			m.taskNode["UPID:clone"] = "node1"
 			write("UPID:clone")
@@ -358,6 +360,9 @@ func (m *mockProxmox) handler(t *testing.T) http.Handler {
 			vm.Tags = r.PostForm.Get("tags")
 			vm.Description = r.PostForm.Get("description")
 			vm.IPConfig = r.PostForm.Get("ipconfig0")
+			if value := r.PostForm.Get("net0"); value != "" {
+				vm.Net0 = value
+			}
 			if value := r.PostForm.Get("memory"); value != "" {
 				parsed, parseErr := strconv.ParseInt(value, 10, 64)
 				require.NoError(t, parseErr)
@@ -452,6 +457,7 @@ func (m *mockProxmox) handler(t *testing.T) http.Handler {
 				"tags":        vm.Tags,
 				"description": vm.Description,
 				"ipconfig0":   vm.IPConfig,
+				"net0":        vm.Net0,
 				"bootdisk":    vm.BootDisk,
 				"scsi0":       vm.DiskDef,
 				"template":    vm.Template,
@@ -495,17 +501,21 @@ func TestProviderLifecycle(t *testing.T) {
 		wantIP          string
 		minMemoryMB     *int64
 		wantMinMemoryMB int64
+		networkBridge   string
 	}{
 		{name: "static", networkMode: "static", wantIP: "10.10.20.100", wantMinMemoryMB: 1024},
 		{name: "dhcp", networkMode: "dhcp", wantIP: "10.10.30.100", wantMinMemoryMB: 1024},
 		{name: "balloon minimum", networkMode: "dhcp", wantIP: "10.10.30.100", minMemoryMB: int64Ptr(2048), wantMinMemoryMB: 2048},
 		{name: "balloon disabled", networkMode: "dhcp", wantIP: "10.10.30.100", minMemoryMB: int64Ptr(0), wantMinMemoryMB: 0},
+		{name: "static bridge", networkMode: "static", wantIP: "10.10.20.100", wantMinMemoryMB: 1024, networkBridge: "vmbr1"},
+		{name: "dhcp bridge", networkMode: "dhcp", wantIP: "10.10.30.100", wantMinMemoryMB: 1024, networkBridge: "vmbr1"},
 	}
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
 			mock := newMockProxmox()
 			mock.template.MinMemoryMB = 1024
+			mock.template.Net0 = "virtio=02:00:00:00:00:01,bridge=vmbr0,tag=42,firewall=1"
 			server := httptest.NewServer(mock.handler(t))
 			defer server.Close()
 
@@ -521,6 +531,7 @@ func TestProviderLifecycle(t *testing.T) {
 			group.VMIDRange = "5000-5005"
 			group.Nodes = LaxStringList{"node1"}
 			group.NetworkMode = tc.networkMode
+			group.NetworkBridge = tc.networkBridge
 			group.StateFile = filepath.Join(t.TempDir(), "state.json")
 			group.CIUser = "ubuntu"
 			group.CloneMode = "full"
@@ -566,6 +577,11 @@ func TestProviderLifecycle(t *testing.T) {
 			require.Equal(t, "ceph-vm", vm.Storage)
 			require.Equal(t, int64(4096), vm.MemoryMB)
 			require.Equal(t, tc.wantMinMemoryMB, vm.MinMemoryMB)
+			wantNet0 := mock.template.Net0
+			if tc.networkBridge != "" {
+				wantNet0 = strings.Replace(wantNet0, "bridge=vmbr0", "bridge="+tc.networkBridge, 1)
+			}
+			require.Equal(t, wantNet0, vm.Net0)
 			require.Equal(t, 4, vm.CPUCores)
 			require.Equal(t, int64(20*1024), vm.DiskMB)
 
