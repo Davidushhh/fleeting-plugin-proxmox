@@ -502,6 +502,7 @@ func TestProviderLifecycle(t *testing.T) {
 		minMemoryMB     *int64
 		wantMinMemoryMB int64
 		networkBridge   string
+		stopVM          bool
 	}{
 		{name: "static", networkMode: "static", wantIP: "10.10.20.100", wantMinMemoryMB: 1024},
 		{name: "dhcp", networkMode: "dhcp", wantIP: "10.10.30.100", wantMinMemoryMB: 1024},
@@ -509,6 +510,8 @@ func TestProviderLifecycle(t *testing.T) {
 		{name: "balloon disabled", networkMode: "dhcp", wantIP: "10.10.30.100", minMemoryMB: int64Ptr(0), wantMinMemoryMB: 0},
 		{name: "static bridge", networkMode: "static", wantIP: "10.10.20.100", wantMinMemoryMB: 1024, networkBridge: "vmbr1"},
 		{name: "dhcp bridge", networkMode: "dhcp", wantIP: "10.10.30.100", wantMinMemoryMB: 1024, networkBridge: "vmbr1"},
+		{name: "replace stopped static VM", networkMode: "static", wantIP: "10.10.20.100", wantMinMemoryMB: 1024, stopVM: true},
+		{name: "replace stopped DHCP VM", networkMode: "dhcp", wantIP: "10.10.30.100", wantMinMemoryMB: 1024, stopVM: true},
 	}
 
 	for _, tc := range testCases {
@@ -584,6 +587,37 @@ func TestProviderLifecycle(t *testing.T) {
 			require.Equal(t, wantNet0, vm.Net0)
 			require.Equal(t, 4, vm.CPUCores)
 			require.Equal(t, int64(20*1024), vm.DiskMB)
+
+			if tc.stopVM {
+				mock.mu.Lock()
+				stopped := mock.vms[5000]
+				stopped.Status = "stopped"
+				mock.vms[5000] = stopped
+				mock.mu.Unlock()
+				var removed []string
+				require.NoError(t, group.Update(context.Background(), func(id string, state provider.State) {
+					if state == provider.StateDeleted {
+						removed = append(removed, id)
+					}
+				}))
+				require.Equal(t, ids, removed)
+				require.Empty(t, mock.snapshotVMs())
+				count, err = group.Increase(context.Background(), 1)
+				require.NoError(t, err)
+				require.Equal(t, 1, count)
+				require.Eventually(t, func() bool {
+					ready := false
+					err := group.Update(context.Background(), func(id string, state provider.State) {
+						if id == ids[0] && state == provider.StateRunning {
+							ready = true
+						}
+					})
+					return err == nil && ready
+				}, 2*time.Second, 25*time.Millisecond)
+				replacement, err := group.ConnectInfo(context.Background(), ids[0])
+				require.NoError(t, err)
+				require.Equal(t, tc.wantIP, replacement.InternalAddr)
+			}
 
 			deleted, err := group.Decrease(context.Background(), ids)
 			require.NoError(t, err)

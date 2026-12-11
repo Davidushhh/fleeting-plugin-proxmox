@@ -517,4 +517,6 @@ See [`examples/docker-autoscaler.config.toml`](/workspace/fleeting-plugin-proxmo
 - Use a subnet dedicated to ephemeral runner VMs. Do not share it with manually managed VMs.
 - Changing the static IP pool is disruptive: managed VMs outside the new pool are deleted during plugin startup.
 - `network_mode = "dhcp"` skips the local IP allocator and requires the guest agent to report the acquired address.
+- Guest-agent IP discovery ignores container interfaces named `docker0`, `br-<12 lowercase hex digits>` and `veth*`. IPv4 addresses in `172.16.0.0/12` on other interfaces remain valid. Custom container bridge names are not detected automatically.
+- Managed VMs that are stopped outside active provisioning or another plugin operation are deleted during reconciliation so Runner can replace them. Cleanup failures are reported and retried on the next reconciliation. Suspended VMs are not treated as stopped.
 - For `docker-autoscaler`, the template VM must already contain a working Docker Engine configuration suitable for GitLab Runner.

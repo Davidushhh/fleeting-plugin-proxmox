@@ -74,8 +74,9 @@ func TestListReportsPausedVMAsSuspended(t *testing.T) {
 	client, err := proxmoxclient.New(proxmoxclient.Config{BaseURL: server.URL})
 	require.NoError(t, err)
 	group := &Group{
-		client: client,
-		cfg:    Config{Pool: "gitlab-runners", VMIDMin: 1000, VMIDMax: 2000, NamePrefix: "runner"},
+		client:       client,
+		cfg:          Config{Pool: "gitlab-runners", VMIDMin: 1000, VMIDMax: 2000, NamePrefix: "runner"},
+		pendingVMIDs: map[int]struct{}{1003: {}},
 	}
 
 	instances, err := group.List(context.Background())
@@ -90,5 +91,5 @@ func TestListReportsPausedVMAsSuspended(t *testing.T) {
 		instanceID("node1", 1002): provider.StateRunning,
 		instanceID("node1", 1003): provider.StateCreating,
 	}, states)
-	require.Zero(t, statusCalls["1003"], "stopped VMs cannot be paused, so their status should not be queried")
+	require.Zero(t, statusCalls["1003"], "a VM still being provisioned must not be cleaned up")
 }

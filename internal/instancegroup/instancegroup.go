@@ -114,6 +114,7 @@ type Group struct {
 }
 
 var diskSizePattern = regexp.MustCompile(`(?:^|,)size=([0-9]+(?:\.[0-9]+)?)([KMGT])(?:,|$)`)
+var containerInterfacePattern = regexp.MustCompile(`^(docker0|br-[0-9a-f]{12}|veth.*)$`)
 var linkedClonePluginTypes = map[string]struct{}{
 	"dir":      {},
 	"nfs":      {},
@@ -254,10 +255,6 @@ func (g *Group) Init(ctx context.Context) error {
 		return err
 	}
 
-	if err := g.cleanupPreexistingStopped(ctx, topology.resources); err != nil {
-		return err
-	}
-
 	managed, err := g.List(ctx)
 	if err != nil {
 		return err
@@ -287,37 +284,6 @@ func (g *Group) Init(ctx context.Context) error {
 		return err
 	}
 	g.startTemplateRefresh()
-	return nil
-}
-
-func (g *Group) cleanupPreexistingStopped(ctx context.Context, resources []proxmoxclient.ClusterResource) error {
-	for _, resource := range resources {
-		if !g.isManaged(resource) {
-			continue
-		}
-		if resource.Status != "stopped" && resource.Status != "paused" {
-			continue
-		}
-
-		instance := ManagedInstance{
-			ID:    instanceID(resource.Node, resource.VMID),
-			Node:  resource.Node,
-			VMID:  resource.VMID,
-			Name:  resource.Name,
-			State: provider.StateDeleting,
-		}
-
-		g.log.Warn("deleting preexisting stopped instance", "phase", "cleanup", "instance", instance.ID, "status", resource.Status)
-		if err := g.safeDestroyManagedVM(ctx, instance); err != nil {
-			return fmt.Errorf("delete preexisting stopped instance %s: %w", instance.ID, err)
-		}
-		if g.pool != nil {
-			if err := g.pool.Forget(ctx, instance.ID); err != nil {
-				return fmt.Errorf("forget lease for %s: %w", instance.ID, err)
-			}
-		}
-	}
-
 	return nil
 }
 
@@ -872,6 +838,20 @@ func (g *Group) List(ctx context.Context) ([]ManagedInstance, error) {
 			continue
 		}
 
+		if resource.Status == "stopped" {
+			deleted, err := g.cleanupStoppedInstance(ctx, resource)
+			if err != nil {
+				return nil, fmt.Errorf("cleanup stopped instance %s/%d: %w", resource.Node, resource.VMID, err)
+			}
+			if deleted {
+				instances = append(instances, ManagedInstance{
+					ID: instanceID(resource.Node, resource.VMID), Node: resource.Node,
+					VMID: resource.VMID, Name: resource.Name, State: provider.StateDeleted,
+				})
+				continue
+			}
+		}
+
 		// /cluster/resources reports a suspended VM as "running", and fleeting observes
 		// suspend/resume transitions only through List, so running VMs need qmpstatus.
 		var qmpStatus string
@@ -951,6 +931,55 @@ func (g *Group) List(ctx context.Context) ([]ManagedInstance, error) {
 	g.mu.Unlock()
 
 	return instances, nil
+}
+
+func (g *Group) cleanupStoppedInstance(ctx context.Context, resource proxmoxclient.ClusterResource) (bool, error) {
+	id := instanceID(resource.Node, resource.VMID)
+	g.mu.Lock()
+	_, provisioning := g.pendingVMIDs[resource.VMID]
+	_, busy := g.transient[id]
+	if provisioning || busy {
+		g.mu.Unlock()
+		return false, nil
+	}
+	g.transient[id] = provider.StateDeleting
+	g.pendingVMIDs[resource.VMID] = struct{}{}
+	g.mu.Unlock()
+	defer func() {
+		g.mu.Lock()
+		delete(g.transient, id)
+		delete(g.pendingVMIDs, resource.VMID)
+		g.mu.Unlock()
+	}()
+
+	cleanupCtx, cancel := context.WithTimeout(ctx, g.cfg.ShutdownTimeout)
+	defer cancel()
+	deleted := false
+	err := g.deleteLimiter.Do(cleanupCtx, func(ctx context.Context) error {
+		// The cluster snapshot can lag behind a restart. Never stop a VM just to clean it up.
+		status, err := g.client.GetVMStatus(ctx, resource.Node, resource.VMID)
+		if err != nil {
+			return err
+		}
+		if status.Status != "stopped" {
+			return nil
+		}
+		g.log.Warn("deleting stopped instance", "phase", "cleanup", "instance", id)
+		if err := g.safeDestroyManagedVM(ctx, ManagedInstance{ID: id, Node: resource.Node, VMID: resource.VMID}); err != nil {
+			return err
+		}
+		if g.pool != nil {
+			if err := g.pool.Release(ctx, id); err != nil {
+				return err
+			}
+		}
+		deleted = true
+		g.mu.Lock()
+		delete(g.accepted, id)
+		g.mu.Unlock()
+		return nil
+	})
+	return deleted, err
 }
 
 func (g *Group) MetricsSnapshot(ctx context.Context) (metrics.Snapshot, error) {
@@ -1965,6 +1994,9 @@ func (g *Group) discoverIPAddress(ctx context.Context, node string, vmid int, ex
 		interfaces, err := g.client.GetAgentInterfaces(waitCtx, node, vmid)
 		if err == nil {
 			for _, iface := range interfaces {
+				if containerInterfacePattern.MatchString(iface.Name) {
+					continue
+				}
 				for _, ip := range iface.IPAddresses {
 					if ip.IPType != "ipv4" {
 						continue
