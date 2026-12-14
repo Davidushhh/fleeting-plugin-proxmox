@@ -11,6 +11,7 @@ import (
 
 	"github.com/hashicorp/go-hclog"
 	"github.com/stretchr/testify/require"
+	"gitlab.com/gitlab-org/fleeting/fleeting/provider"
 
 	"gitlab.com/gitlab-org/fleeting/plugins/proxmox/internal/limiter"
 	"gitlab.com/gitlab-org/fleeting/plugins/proxmox/internal/metrics"
@@ -468,4 +469,21 @@ type recordingProblemReporter struct {
 
 func (r *recordingProblemReporter) ReportProblem(event metrics.ProblemEvent) {
 	r.events = append(r.events, event)
+}
+
+func TestAvailableVMIDsSkipsAcceptedUntilReported(t *testing.T) {
+	t.Parallel()
+
+	// 5001 failed its clone and was not yet reported as deleted: reusing it would fold a
+	// second request into the same fleeting instance and leave that request pending.
+	group := &Group{
+		cfg:          Config{VMIDMin: 5000, VMIDMax: 5005},
+		pendingVMIDs: map[int]struct{}{5002: {}},
+		accepted: map[string]acceptedProvision{
+			"node1/5001": {Node: "node1", VMID: 5001, State: provider.StateDeleted},
+		},
+	}
+	resources := []proxmoxclient.ClusterResource{{Type: "qemu", Node: "node1", VMID: 5000}}
+
+	require.Equal(t, []int{5003, 5004}, group.availableVMIDs(resources, 2))
 }

@@ -740,7 +740,8 @@ func (c *Client) VMIDAvailable(ctx context.Context, vmid int) (bool, error) {
 	err := c.getWithQuery(ctx, "/cluster/nextid", url.Values{"vmid": {strconv.Itoa(vmid)}}, &id)
 	if err != nil {
 		var apiErr *APIError
-		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest && strings.TrimSpace(apiErr.Fields["vmid"]) == fmt.Sprintf("VM %d already exists", vmid) {
+		// Proxmox VE 8 says "VM <id> already exists", 9 says "guest ID <id> is already in use".
+		if errors.As(err, &apiErr) && apiErr.StatusCode == http.StatusBadRequest && vmidInUse(strings.TrimSpace(apiErr.Fields["vmid"]), vmid) {
 			return false, nil
 		}
 		return false, err
@@ -749,6 +750,10 @@ func (c *Client) VMIDAvailable(ctx context.Context, vmid int) (bool, error) {
 		return false, fmt.Errorf("unexpected nextid response: requested %d, received %d", vmid, id)
 	}
 	return true, nil
+}
+
+func vmidInUse(message string, vmid int) bool {
+	return message == fmt.Sprintf("VM %d already exists", vmid) || message == fmt.Sprintf("guest ID %d is already in use", vmid)
 }
 
 func (c *Client) WaitForTask(ctx context.Context, node, upid string, pollInterval time.Duration) error {

@@ -18,6 +18,7 @@ func TestVMIDAvailable(t *testing.T) {
 		{"string", `{"data":"5000"}`, 200, true, false},
 		{"number", `{"data":5000}`, 200, true, false},
 		{"occupied", `{"errors":{"vmid":"VM 5000 already exists"},"data":null}`, 400, false, false},
+		{"occupied pve9", `{"errors":{"vmid":"guest ID 5000 is already in use"},"data":null}`, 400, false, false},
 		{"permission", `{"data":null}`, 403, false, true},
 		{"wrong id", `{"data":5001}`, 200, false, true},
 		{"missing", `{"data":null}`, 200, false, true},

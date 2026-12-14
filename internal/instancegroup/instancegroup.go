@@ -2895,6 +2895,12 @@ func (g *Group) availableVMIDs(resources []proxmoxclient.ClusterResource, limit 
 	for vmid := range g.pendingVMIDs {
 		used[vmid] = struct{}{}
 	}
+	// An accepted provision stays until List has reported its final state. Reusing its VMID
+	// earlier gives a second request the same instance ID: fleeting folds both into one
+	// instance and the second request stays pending in the taskscaler for good.
+	for _, accepted := range g.accepted {
+		used[accepted.VMID] = struct{}{}
+	}
 	vmids := make([]int, 0, limit)
 	for vmid := g.cfg.VMIDMin; vmid <= g.cfg.VMIDMax; vmid++ {
 		if _, exists := used[vmid]; exists {
